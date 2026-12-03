@@ -19,6 +19,8 @@ function loadSource(filename, mocks, globals = {}) {
     require(id) {
       if (Object.hasOwn(mocks, id)) return mocks[id];
       if (id === "zod") return require(id);
+      // Pure local helper with no other dependencies: load the real source.
+      if (id === "./diagram_sections") return loadSource("diagram_sections.ts", {});
       throw new Error(`Unexpected dependency: ${id}`);
     },
     ...globals,

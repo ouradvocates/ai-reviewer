@@ -4,6 +4,11 @@ import { formatFileDiff, File, FileDiff, generateFileCodeDiff } from "./diff";
 import { ReviewCommentThread } from "./comments";
 import config from "./config";
 import { generateDiagram, formatDiagramForMarkdown, analyzeForDiagramOpportunities } from "./diagrams";
+import {
+  dedupeGeneratedDiagramSections,
+  extractGeneratedDiagramSections,
+  insertAfterSummary,
+} from "./diagram_sections";
 
 type PullRequestSummaryPrompt = {
   prTitle: string;
@@ -443,10 +448,18 @@ IMPORTANT:
 - If the original description contains any valuable information, preserve it while expanding upon it
 - The Summary section should be extremely concise, focusing only on the key changes`;
 
+  // A previous run's generated diagram section is part of the current
+  // description. Hide it from the LLM (which would otherwise preserve it) so the
+  // freshly generated diagram replaces it instead of duplicating it.
+  const { cleaned: descriptionForPrompt, removed: previousDiagramSections } =
+    config.enableDiagramGeneration
+      ? extractGeneratedDiagramSections(pr.prDescription)
+      : { cleaned: pr.prDescription, removed: [] as string[] };
+
   let userPrompt = `Fill in the following PR description with information about these changes:
 
 <Current PR Description>
-${pr.prDescription}
+${descriptionForPrompt}
 </Current PR Description>
 
 <PR Title>
@@ -486,6 +499,7 @@ Start with a Summary section that provides a high-level overview, then fill in t
   }
 
   // Generate diagram if enabled and summary is provided
+  let diagramInserted = false;
   if (config.enableDiagramGeneration && summary) {
     try {
       const opportunities = analyzeForDiagramOpportunities(summary, pr.files);
@@ -504,17 +518,9 @@ Start with a Summary section that provides a high-level overview, then fill in t
         if (diagramResult.shouldGenerate) {
           const diagramMarkdown = formatDiagramForMarkdown(diagramResult);
           if (diagramMarkdown) {
-            // Insert diagram after the summary section
-            const summaryIndex = filledTemplate.indexOf('## Summary');
-            if (summaryIndex !== -1) {
-              // Find the end of the summary section
-              const nextSectionIndex = filledTemplate.indexOf('\n## ', summaryIndex + 10);
-              const insertIndex = nextSectionIndex !== -1 ? nextSectionIndex : filledTemplate.length;
-              filledTemplate = filledTemplate.slice(0, insertIndex) + '\n' + diagramMarkdown + filledTemplate.slice(insertIndex);
-            } else {
-              // If no summary section, prepend the diagram
-              filledTemplate = diagramMarkdown + filledTemplate;
-            }
+            // Insert diagram after the summary section (replaces any previous one)
+            filledTemplate = insertAfterSummary(filledTemplate, diagramMarkdown);
+            diagramInserted = true;
           }
         }
       }
@@ -522,6 +528,18 @@ Start with a Summary section that provides a high-level overview, then fill in t
       console.warn('Failed to generate diagram:', error);
       // Continue without diagram - don't fail the entire process
     }
+  }
+
+  if (config.enableDiagramGeneration) {
+    // No new diagram this run: keep the previous one rather than dropping it.
+    if (!diagramInserted && previousDiagramSections.length > 0) {
+      filledTemplate = insertAfterSummary(
+        filledTemplate,
+        previousDiagramSections.slice(-1)[0] + "\n\n"
+      );
+    }
+    // Final guard: never leave more than one generated diagram section.
+    filledTemplate = dedupeGeneratedDiagramSections(filledTemplate);
   }
 
   return filledTemplate;
